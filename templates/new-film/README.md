@@ -23,8 +23,9 @@ Then:
 queue passes `VIDEOHUB_DIR`), finds Edge or Chrome by itself (`CHROME` env overrides) and needs `ffmpeg` on PATH
 (`FFMPEG` env overrides). Run by hand: `node render.js 2` → `render/<folder>.mp4` with sound.
 
-Speed without quality loss: when the page is one `VW`×`VH` canvas with nothing over it (like this template), frames
-are read straight from the canvas (lossless); otherwise they are PNG screenshots (lossless too, slower). Keep the whole
-picture on the canvas — draw captions on it, not as HTML over it. The encoder is `VIDEOHUB_ENCODER` = `auto` (graphics
-card when it can, else x264) | `nvenc` | `amf` | `qsv` | `x264`. Every frame must depend only on `t`: two browser copies
+Speed: when the page is one `VW`×`VH` canvas with nothing over it (like this template), the graphics card draws and
+encodes the frames when it can, or they are read straight from the canvas; otherwise they are PNG screenshots (slower).
+Keep the whole picture on the canvas — draw captions on it, not as HTML over it. The encoder is `VIDEOHUB_ENCODER` =
+`auto` (graphics card when it can, else x264) | `nvenc` | `amf` | `qsv` | `x264`; naming one uses ffmpeg's encoder
+instead of the browser's. Every frame must depend only on `t`: two browser copies
 render different chunks at the same time. Details: `docs/RENDER-SPEED.md` in the VideoHub folder.

@@ -5,21 +5,42 @@ render fast without losing quality, how to pick the encoder, how to check qualit
 
 ## What the render script does
 1. **Frames straight from the canvas.** When the page has exactly one canvas of `VW`×`VH` that holds the whole picture
-   (shown at 0,0 at full size, nothing else visible over it, no CSS opacity/filter/mask, sRGB, 2D or WebGL), each
-   frame's pixels are read from the canvas (`getImageData` / `readPixels`), handed to a Web Worker (transferable
-   buffer, no copy) and sent to the script over a local WebSocket as a Blob; ffmpeg gets raw RGBA. The script's own
-   small WebSocket reader streams every piece to ffmpeg as it arrives (no package needed). At most 2 frames are in flight:
-   the script acks a frame once ffmpeg's pipe holds at most one more, pauses the socket above two and resumes it on
-   `drain` (and before closing ffmpeg's input, so the last frame is never held back).
+   (shown at 0,0 at full size, nothing else visible over it, no CSS opacity/filter/mask, sRGB, 2D or WebGL), its frames
+   take one of two paths. `VIDEOHUB_TRANSPORT` = `auto` (gpu, else raw, else screenshots) | `raw` | `png`.
+
+   **gpu: drawn and encoded on the graphics card.** The canvas is copied to a WebGL 2 canvas, checked and converted there,
+   and encoded there by the browser's own H.264 encoder (WebCodecs). A frame never comes back to main memory; the script
+   gets the finished chunk and ffmpeg only wraps it (`-c copy`).
+   - Used when `VIDEOHUB_ENCODER` is `auto` or unset, the browser has a graphics-card H.264 encoder for the size, and a
+     card of 16 plain colours sent through the whole path comes back within 4 of 255 levels. Otherwise the raw path takes
+     over and the log says why.
+   - One film, one path: a partial or resumed render follows the chunks already on disk, so a film rendered before stays
+     on the raw path until its next full render. If the gpu path fails half-way (a frame with transparent pixels, a chunk
+     that fails twice), the chunks it made are rendered again on the raw path.
+   - Constant quality: qp 14, and qp 6 for four frames a second, which carry the dither of still areas. The brightness is
+     dithered (8×8 ordered) when it is rounded to limited range. Without both, dark glows had twice the banding of the
+     raw path.
+   - Film grain: a chunk that needs far more than 0.32 bits per pixel is encoded again, coarser (`grainy picture` in the
+     log). A preview skips this.
+   - Colours are limited-range BT.709 and tagged so (the raw path stays BT.601).
+
+   **raw: read back and encoded by ffmpeg.** Each frame's pixels are read from the canvas (`getImageData` /
+   `readPixels`), handed to a Web Worker (transferable buffer, no copy) and sent to the script over a local WebSocket as a
+   Blob; ffmpeg gets raw RGBA. The script's own small WebSocket reader streams every piece to ffmpeg as it arrives (no
+   package needed). At most 2 frames are in flight: the script acks a frame once ffmpeg's pipe holds at most one more,
+   pauses the socket above two and resumes it on `drain` (and before closing ffmpeg's input, so the last frame is never
+   held back).
    Any other page (several canvases, HTML text over the canvas, transparency) is captured as **PNG screenshots** —
    lossless as well, only slower. A frame with transparent pixels switches that worker to screenshots (a screenshot
    shows the page behind the canvas, the raw pixels would not). `VIDEOHUB_TRANSPORT=png` forces screenshots.
-   Each worker prints which path it uses: `[w0] frames: raw canvas pixels` or `[w0] frames: PNG screenshots (why)`.
-2. **2D canvases are drawn in software** (`--disable-accelerated-2d-canvas`): Chromium moves a canvas that is read back
-   often to software drawing anyway, and with both paths on the same rasteriser raw frames and screenshots are
-   pixel-identical. WebGL is not affected.
-3. **Encoder** from `VIDEOHUB_ENCODER` (below). RGB is converted to YUV 4:2:0 with the BT.601 matrix (what renders
-   used before, so old and new chunks of a film match) and the file is tagged so.
+   Each worker prints which path it uses: `[w0] frames: drawn and encoded on the graphics card`,
+   `[w0] frames: raw canvas pixels` or `[w0] frames: PNG screenshots (why)`.
+2. **2D canvases are drawn in software** on the raw path and for screenshots (`--disable-accelerated-2d-canvas`): Chromium
+   moves a canvas that is read back often to software drawing anyway, and with both on the same rasteriser raw frames and
+   screenshots are pixel-identical. On the gpu path nothing is read back, so the graphics card draws them: edges of text
+   and gradients can differ by a few levels. WebGL is not affected.
+3. **Encoder** from `VIDEOHUB_ENCODER` (below), for the raw path and screenshots. RGB is converted to YUV 4:2:0 with
+   the BT.601 matrix (what renders used before, so old and new chunks of a film match) and the file is tagged so.
 4. **Watchdog:** a chunk that takes longer than 60 s + 2 s per frame is killed and rendered again in a fresh browser,
    up to 3 times.
 5. **Parallel browser copies** (`node render.js <workers>`, VideoHub's "Parallel" setting): 2 is the sweet spot
@@ -31,8 +52,10 @@ Everything VideoHub reads from the script is unchanged: `FPS`, `CH`, `VW`, `VH`,
 
 ## Choosing the encoder
 `VIDEOHUB_ENCODER` = `auto` | `nvenc` | `amf` | `qsv` | `x264` (default `auto`).
-- `auto` tries a tiny test encode with NVIDIA NVENC, then AMD AMF, then Intel Quick Sync, and uses the first that
-  works; otherwise x264 on the processor. A named encoder that does not work on the PC falls back to x264 (and says so).
+- `auto` uses the gpu path (above) when it works. Naming an encoder keeps the gpu path off.
+- For the raw path and screenshots `auto` tries a tiny test encode with NVIDIA NVENC, then AMD AMF, then Intel Quick
+  Sync, and uses the first that works; otherwise x264 on the processor. A named encoder that does not work on the PC falls
+  back to x264 (and says so).
 - VideoHub passes the choice from setup / **Settings → Render speed** (`render.encoder` in `data\config.json`) to every
   render job, unless the job sets its own (the render dialog's *Encoder*). Scripts that ignore the variable are not
   affected. `GET /api/encoders` (and `node scripts\init-config.mjs --detect`) shows what this PC can use; the result is
@@ -60,6 +83,8 @@ the same.
    bitrate ceiling.
 3. Raw path = screenshots: render with `VIDEOHUB_TRANSPORT=png VIDEOHUB_ENCODER=lossless` and with
    `VIDEOHUB_ENCODER=lossless`, then compare `ffmpeg -i video.mp4 -pix_fmt rgb24 -f framemd5 -` of both: every line equal.
+4. The gpu path: the lossless reference is drawn in software, the gpu path's frames by the graphics card. Their small
+   differences count against it although nothing was lost in encoding.
 
 ## What was measured (one test PC)
 A desktop PC with a 12-thread processor and an AMD RDNA2-class graphics card (no NVIDIA, no Intel GPU), Windows 11,
@@ -80,6 +105,18 @@ are kept because they are lossless and only used when the raw path cannot be. Wh
 frame's ArrayBuffer from the worker (~70 ms per 8 MB frame; a Blob is ~2.5× faster), and the `ws` package as the
 receiver (unmasking and joining 8 MB messages cost ~15 ms of the script's only thread per frame and capped renders at
 ~30–34 fps).
+
+**The gpu path, on another PC** (32-thread processor, NVIDIA RTX 50-series card, Windows 11, Edge headless) — the same
+clip, 2 workers, two runs:
+
+| Path | Encoder | Time | fps | Size |
+|---|---|---|---|---|
+| raw canvas pixels | NVENC | 13.8 s | ~43 | 14.0 MB |
+| gpu | the browser's H.264 on the card | 4.9–5.0 s | ~121 | 9.9 MB |
+
+A 20 s 1080p60 film with dark glows and text: the whole queue job went from 41 s to 13–14 s; against a lossless reference
+drawn by the graphics card the gpu path scored VMAF 98.7. 4 s test films with light to strong moving grain came out at 0.9
+to 1.7 times the raw path's size (3.5 to 4.6 times without the second, coarser encode).
 
 **Raw = screenshots** — hello-film 10 s at 30 fps (300 frames) through both paths, lossless: all 300 frames identical
 (framemd5); a WebGL test page (60 frames): identical. Without software 2D drawing, frames differed by ±1 in most pixels
@@ -108,6 +145,8 @@ brightness only, came out ~0.4 lower on this soft synthetic clip. The difference
 reported as measured.
 
 ## Not verified
+- The gpu path on AMD and Intel cards, on Linux and on macOS: it was only run on an NVIDIA card under Windows. Its colour
+  check decides on each PC; an old Chrome 131 fails it and gets the raw path.
 - NVENC and Quick Sync: no such hardware on the test PC. Their arguments are a measurement from another PC (NVENC) and a
   proposal (QSV); `auto` falls back to x264 when their test encode fails.
 - Films with heavy 2D effects (large blurs/shadows): software 2D drawing could be slower than GPU drawing there; the
